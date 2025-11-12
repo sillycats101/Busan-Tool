@@ -1,0 +1,30 @@
+{
+  "name": "busan-tool",
+  "version": "1.0.0",
+  "description": "Busan System & Program Checker",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "package": "electron-packager . Busan-Tool --platform=win32 --arch=x64 --out=dist --overwrite",
+    "dist": "electron-builder --win portable"
+  },
+  "devDependencies": {
+    "electron": "^26.2.0",
+    "electron-packager": "^17.1.2",
+    "electron-builder": "^25.0.0"
+  },
+  "build": {
+    "appId": "com.example.busan-tool",
+    "productName": "Busan-Tool",
+    "win": {
+      "target": [
+        "portable"
+      ],
+      "icon": "icon.ico"
+    },
+    "files": [
+      "**/*"
+    ],
+    "asar": true
+  }
+}
