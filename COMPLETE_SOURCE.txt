@@ -1,0 +1,1464 @@
+﻿const { app, BrowserWindow, ipcMain } = require('electron');
+const { exec } = require('child_process');
+const path = require('path');
+
+function createWindow() {
+  const win = new BrowserWindow({
+    width: 1000,
+    height: 700,
+    backgroundColor: '#000000',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false
+    }
+  });
+
+  win.loadFile('support-tool.html');
+}
+
+app.whenReady().then(createWindow);
+
+app.on('window-all-closed', () => {
+  if (process.platform !== 'darwin') app.quit();
+});
+
+app.on('activate', () => {
+  if (BrowserWindow.getAllWindows().length === 0) createWindow();
+});
+
+// ---------- Helper: Registry-based Program Check ----------
+const psCheckProgram = prog => {
+  return new Promise(res => {
+    const cmd = `powershell -Command "Get-ChildItem 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall','HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall','HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall' | Get-ItemProperty | Where-Object { $_.DisplayName -like '*${prog}*' } | Select-Object -ExpandProperty DisplayName"`;
+    exec(cmd, (err, out) => {
+      if (out && out.toLowerCase().includes(prog.toLowerCase())) {
+        res((prog === "Vanguard") ? `${prog}: âš ï¸ WARNING Installed` : `${prog}: âœ… Installed`);
+      } else {
+        res(`${prog}: âŒ Not Found`);
+      }
+    });
+  });
+};
+
+// ---------- Program / AV Check ----------
+ipcMain.handle('check-programs', async () => {
+  const programs = [
+    "McAfee","Norton","Kaspersky","Avast","AVG",
+    "ESET NOD32","Malwarebytes","360 Secure",
+    "Faceit","Vanguard","Esea"
+  ];
+
+  const checks = programs.map(prog => psCheckProgram(prog));
+  const results = await Promise.all(checks);
+  return results.join('\n');
+});
+
+// ---------- System / Denuvo Check ----------
+ipcMain.handle('check-system', async () => {
+  const secureBoot = await new Promise(res => {
+    exec(`powershell "Confirm-SecureBootUEFI"`, (err, out) => res(out.includes('True') ? 'âœ… Enabled' : 'âŒ Disabled'));
+  });
+
+  const tpm = await new Promise(res => {
+    exec(`powershell "Get-Tpm | Select-Object TpmReady"`, (err, out) => res(out.includes('True') ? 'âœ… Enabled' : 'âŒ Disabled'));
+  });
+
+  const virt = await new Promise(res => {
+    exec(`powershell "(Get-CimInstance Win32_Processor).VirtualizationFirmwareEnabled"`, (err, out) => res(out.includes('True') ? 'âœ… Enabled' : 'âŒ Disabled'));
+  });
+
+  return `Secure Boot: ${secureBoot}\nTPM: ${tpm}\nVirtualization: ${virt}`;
+});
+
+// ---------- Game Bar Check ----------
+ipcMain.handle('check-gamebar', async () => {
+  return await new Promise(res => {
+    exec(`powershell "Get-ItemProperty -Path 'HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\GameBar' -Name AllowAutoGameMode"`,
+      (err, out) => {
+        if(out && out.includes('1')) res('Game Bar: âœ… Enabled');
+        else res('Game Bar: âŒ Disabled');
+      });
+  });
+});
+
+// ---------- Full System Check ----------
+ipcMain.handle('check-full-system', async () => {
+  const results = {};
+
+  // Virus & Threat Protection
+  results.virus = await new Promise(res => {
+    exec(`powershell "Get-MpComputerStatus | Select-Object -ExpandProperty AntivirusEnabled"`, (err, out) => {
+      if (out && out.includes('True')) {
+        res({ state: 'enabled', value: 'Enabled' });
+      } else {
+        res({ state: 'disabled', value: 'Disabled' });
+      }
+    });
+  });
+
+  // Firewall
+  results.firewall = await new Promise(res => {
+    exec(`powershell "Get-NetFirewallProfile | Where-Object { $_.Enabled -eq $false } | Measure-Object | Select-Object -ExpandProperty Count"`, (err, out) => {
+      if (out && parseInt(out.trim()) === 0) {
+        res({ state: 'enabled', value: 'Enabled' });
+      } else {
+        res({ state: 'disabled', value: 'Disabled' });
+      }
+    });
+  });
+
+  // Reputation-based Protection
+  results.reputation = await new Promise(res => {
+    exec(`powershell "Get-MpPreference | Select-Object -ExpandProperty PUAProtection"`, (err, out) => {
+      if (out && out.includes('1')) {
+        res({ state: 'enabled', value: 'Enabled' });
+      } else {
+        res({ state: 'disabled', value: 'Disabled' });
+      }
+    });
+  });
+
+  // Exploit Protection
+  results.exploit = await new Promise(res => {
+    exec(`powershell "Get-ProcessMitigation -System | Select-Object -First 1"`, (err, out) => {
+      if (out && out.length > 50) {
+        res({ state: 'enabled', value: 'Enabled' });
+      } else {
+        res({ state: 'disabled', value: 'Disabled' });
+      }
+    });
+  });
+
+  // Kernel Isolation
+  results.kernel = await new Promise(res => {
+    exec(`powershell "Get-CimInstance -ClassName Win32_DeviceGuard -Namespace root\\Microsoft\\Windows\\DeviceGuard | Select-Object -ExpandProperty VirtualizationBasedSecurityStatus"`, (err, out) => {
+      if (out && (out.includes('1') || out.includes('2'))) {
+        res({ state: 'enabled', value: 'Enabled' });
+      } else {
+        res({ state: 'disabled', value: 'Disabled' });
+      }
+    });
+  });
+
+  // Defender Services
+  results.defender = await new Promise(res => {
+    exec(`powershell "Get-Service WinDefend,WdNisSvc,Sense | Where-Object { $_.Status -eq 'Stopped' } | Measure-Object | Select-Object -ExpandProperty Count"`, (err, out) => {
+      const stopped = parseInt(out.trim()) || 0;
+      if (stopped === 0) {
+        res({ state: 'enabled', value: 'Running 3/3' });
+      } else {
+        res({ state: 'disabled', value: `Stopped ${stopped}/3` });
+      }
+    });
+  });
+
+  // Hyper-V
+  results.hyperv = await new Promise(res => {
+    exec(`powershell "Get-WindowsOptionalFeature -Online -FeatureName Microsoft-Hyper-V-All | Select-Object -ExpandProperty State"`, (err, out) => {
+      if (out && out.includes('Enabled')) {
+        res({ state: 'enabled', value: 'Enabled' });
+      } else if (err || out.includes('Disabled')) {
+        res({ state: 'warning', value: 'Removed/Not Admin' });
+      } else {
+        res({ state: 'disabled', value: 'Disabled' });
+      }
+    });
+  });
+
+  // UAC
+  results.uac = await new Promise(res => {
+    exec(`powershell "Get-ItemProperty -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System' -Name EnableLUA | Select-Object -ExpandProperty EnableLUA"`, (err, out) => {
+      if (out && out.includes('1')) {
+        res({ state: 'enabled', value: 'Enabled' });
+      } else {
+        res({ state: 'disabled', value: 'Disabled' });
+      }
+    });
+  });
+
+  // Virtualization
+  results.virtualization = await new Promise(res => {
+    exec(`powershell "(Get-CimInstance Win32_Processor).VirtualizationFirmwareEnabled"`, (err, out) => {
+      if (out && out.includes('True')) {
+        res({ state: 'enabled', value: 'Enabled' });
+      } else {
+        res({ state: 'disabled', value: 'Disabled' });
+      }
+    });
+  });
+
+  // Secure Boot
+  results.secureBoot = await new Promise(res => {
+    exec(`powershell "Confirm-SecureBootUEFI"`, (err, out) => {
+      if (out && out.includes('True')) {
+        res({ state: 'enabled', value: 'Enabled' });
+      } else {
+        res({ state: 'disabled', value: 'Disabled' });
+      }
+    });
+  });
+
+  // TPM
+  results.tpm = await new Promise(res => {
+    exec(`powershell "Get-Tpm | Select-Object -ExpandProperty TpmReady"`, (err, out) => {
+      if (out && out.includes('True')) {
+        res({ state: 'enabled', value: 'Enabled' });
+      } else {
+        res({ state: 'disabled', value: 'Disabled' });
+      }
+    });
+  });
+
+  // BIOS Mode
+  results.bios = await new Promise(res => {
+    exec(`powershell "$env:firmware_type"`, (err, out) => {
+      if (out && out.includes('UEFI')) {
+        res({ state: 'normal', value: 'UEFI' });
+      } else {
+        res({ state: 'normal', value: 'Legacy' });
+      }
+    });
+  });
+
+  // Windows Version
+  results.windows = await new Promise(res => {
+    exec(`powershell "(Get-CimInstance Win32_OperatingSystem).Caption + ' ' + (Get-CimInstance Win32_OperatingSystem).Version"`, (err, out) => {
+      res({ state: 'normal', value: out.trim() || 'Unknown' });
+    });
+  });
+
+  // CPU
+  results.cpu = await new Promise(res => {
+    exec(`powershell "(Get-CimInstance Win32_Processor).Name + ' (' + (Get-CimInstance Win32_Processor).NumberOfCores + ' cores)'"`, (err, out) => {
+      res({ state: 'normal', value: out.trim() || 'Unknown' });
+    });
+  });
+
+  // GPU
+  results.gpu = await new Promise(res => {
+    exec(`powershell "Get-CimInstance Win32_VideoController | Select-Object -First 1 -ExpandProperty Name"`, (err, out) => {
+      res({ state: 'normal', value: out.trim() || 'Unknown' });
+    });
+  });
+
+  // RAM
+  results.ram = await new Promise(res => {
+    exec(`powershell "[math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB, 1)"`, (err, out) => {
+      res({ state: 'normal', value: (out.trim() || '0') + ' GB' });
+    });
+  });
+
+  return results;
+});
+
+// ---------- Defender Remover ----------
+ipcMain.handle('run-defender-remover', async () => {
+  return new Promise((resolve) => {
+    const commands = [
+      'Set-MpPreference -DisableRealtimeMonitoring $true',
+      'Set-ItemProperty -Path "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows Defender" -Name DisableAntiSpyware -Value 1 -Type DWord -Force',
+      'Set-ItemProperty -Path "HKLM:\\SYSTEM\\CurrentControlSet\\Services\\WinDefend" -Name Start -Value 4 -Type DWord -Force',
+      'Set-ItemProperty -Path "HKLM:\\SYSTEM\\CurrentControlSet\\Services\\WdNisSvc" -Name Start -Value 4 -Type DWord -Force',
+      'Stop-Service WinDefend,WdNisSvc -Force -ErrorAction SilentlyContinue'
+    ].join('; ');
+    
+    exec(`powershell -Command "Start-Process powershell -ArgumentList '-NoProfile -ExecutionPolicy Bypass -Command \\"${commands}\\"' -Verb RunAs"`, (err, stdout, stderr) => {
+      if (err) {
+        resolve({ success: false, message: 'Failed to disable Defender: ' + err.message });
+      } else {
+        resolve({ success: true, message: 'Windows Defender has been disabled. Restart may be required.' });
+      }
+    });
+  });
+});
+
+// ---------- Defender Adder ----------
+ipcMain.handle('run-defender-adder', async () => {
+  return new Promise((resolve) => {
+    const batPath = path.join(__dirname, 'defender-adder.bat');
+    exec(`powershell -Command "Start-Process cmd -ArgumentList '/c ${batPath}' -Verb RunAs"`, (err, stdout, stderr) => {
+      if (err) {
+        resolve({ success: false, message: 'Failed to run Defender Adder: ' + err.message });
+      } else {
+        resolve({ success: true, message: 'Defender Adder executed. Check the command window for details.' });
+      }
+    });
+  });
+});
+
+// Allowlist of valid features
+const VALID_FEATURES = [
+  'firewall', 'reputation', 'exploit', 'kernel', 'defender-services',
+  'hyperv', 'uac', 'virtualization', 'secureboot', 'tpm'
+];
+
+// ---------- Disable Individual Features ----------
+ipcMain.handle('disable-feature', async (event, feature) => {
+  return new Promise((resolve) => {
+    // Sanitize input - reject if not in allowlist
+    if (!VALID_FEATURES.includes(feature)) {
+      resolve({ success: false, message: 'Invalid feature specified' });
+      return;
+    }
+    
+    let command = '';
+    let useCmd = false;
+    
+    switch(feature) {
+      case 'firewall':
+        command = 'Set-ItemProperty -Path "HKLM:\\SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\StandardProfile" -Name EnableFirewall -Value 0 -Type DWord -Force; Set-ItemProperty -Path "HKLM:\\SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\DomainProfile" -Name EnableFirewall -Value 0 -Type DWord -Force; Set-ItemProperty -Path "HKLM:\\SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\PublicProfile" -Name EnableFirewall -Value 0 -Type DWord -Force';
+        break;
+      case 'reputation':
+        command = 'Set-ItemProperty -Path "HKLM:\\SOFTWARE\\Microsoft\\Windows Defender\\Real-Time Protection" -Name SpyNetReporting -Value 0 -Type DWord -Force; Set-ItemProperty -Path "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Spynet" -Name SpyNetReporting -Value 0 -Type DWord -Force';
+        break;
+      case 'exploit':
+        command = 'reg add "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\kernel" /v DisableExceptionChainValidation /t REG_DWORD /d 1 /f & reg add "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\kernel" /v MitigationOptions /t REG_QWORD /d 0 /f';
+        useCmd = true;
+        break;
+      case 'kernel':
+        command = 'reg add "HKLM\\SYSTEM\\CurrentControlSet\\Control\\DeviceGuard" /v EnableVirtualizationBasedSecurity /t REG_DWORD /d 0 /f & reg add "HKLM\\SYSTEM\\CurrentControlSet\\Control\\DeviceGuard\\Scenarios\\HypervisorEnforcedCodeIntegrity" /v Enabled /t REG_DWORD /d 0 /f';
+        useCmd = true;
+        break;
+      case 'defender-services':
+        command = 'Set-ItemProperty -Path "HKLM:\\SYSTEM\\CurrentControlSet\\Services\\WinDefend" -Name Start -Value 4 -Type DWord -Force; Set-ItemProperty -Path "HKLM:\\SYSTEM\\CurrentControlSet\\Services\\WdNisSvc" -Name Start -Value 4 -Type DWord -Force; Set-ItemProperty -Path "HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Sense" -Name Start -Value 4 -Type DWord -Force; Stop-Service WinDefend,WdNisSvc,Sense -Force -ErrorAction SilentlyContinue';
+        break;
+      case 'hyperv':
+        command = 'Disable-WindowsOptionalFeature -Online -FeatureName Microsoft-Hyper-V-All -NoRestart';
+        break;
+      case 'uac':
+        command = 'Set-ItemProperty -Path "HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System" -Name EnableLUA -Value 0';
+        break;
+      case 'virtualization':
+        command = 'bcdedit /set hypervisorlaunchtype off';
+        break;
+      case 'secureboot':
+        resolve({ success: false, message: 'Secure Boot must be disabled from BIOS/UEFI settings' });
+        return;
+      case 'tpm':
+        resolve({ success: false, message: 'TPM must be disabled from BIOS/UEFI settings' });
+        return;
+      default:
+        resolve({ success: false, message: 'Unknown feature' });
+        return;
+    }
+    
+    const escapedCommand = command.replace(/"/g, '`"');
+    const execCommand = useCmd
+      ? `powershell -Command "Start-Process cmd -ArgumentList '/c ${command}' -Verb RunAs -WindowStyle Hidden"`
+      : `powershell -Command "Start-Process powershell -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-Command','${escapedCommand}' -Verb RunAs -WindowStyle Hidden"`;
+    
+    exec(execCommand, (err, stdout, stderr) => {
+      if (err) {
+        resolve({ success: false, message: 'Failed to disable ' + feature + ': ' + err.message });
+      } else {
+        resolve({ success: true, message: feature + ' has been disabled. Restart may be required.' });
+      }
+    });
+  });
+});
+
+// ---------- Enable Individual Features ----------
+ipcMain.handle('enable-feature', async (event, feature) => {
+  return new Promise((resolve) => {
+    // Sanitize input - reject if not in allowlist
+    if (!VALID_FEATURES.includes(feature)) {
+      resolve({ success: false, message: 'Invalid feature specified' });
+      return;
+    }
+    
+    let command = '';
+    let useCmd = false;
+    
+    switch(feature) {
+      case 'firewall':
+        command = 'Set-ItemProperty -Path "HKLM:\\SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\StandardProfile" -Name EnableFirewall -Value 1 -Type DWord -Force; Set-ItemProperty -Path "HKLM:\\SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\DomainProfile" -Name EnableFirewall -Value 1 -Type DWord -Force; Set-ItemProperty -Path "HKLM:\\SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\PublicProfile" -Name EnableFirewall -Value 1 -Type DWord -Force';
+        break;
+      case 'reputation':
+        command = 'Set-ItemProperty -Path "HKLM:\\SOFTWARE\\Microsoft\\Windows Defender\\Real-Time Protection" -Name SpyNetReporting -Value 2 -Type DWord -Force; Set-ItemProperty -Path "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Spynet" -Name SpyNetReporting -Value 2 -Type DWord -Force';
+        break;
+      case 'exploit':
+        command = 'reg delete "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\kernel" /v DisableExceptionChainValidation /f & reg delete "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\kernel" /v MitigationOptions /f';
+        useCmd = true;
+        break;
+      case 'kernel':
+        command = 'reg add "HKLM\\SYSTEM\\CurrentControlSet\\Control\\DeviceGuard" /v EnableVirtualizationBasedSecurity /t REG_DWORD /d 1 /f & reg add "HKLM\\SYSTEM\\CurrentControlSet\\Control\\DeviceGuard\\Scenarios\\HypervisorEnforcedCodeIntegrity" /v Enabled /t REG_DWORD /d 1 /f';
+        useCmd = true;
+        break;
+      case 'defender-services':
+        command = 'Set-ItemProperty -Path "HKLM:\\SYSTEM\\CurrentControlSet\\Services\\WinDefend" -Name Start -Value 2 -Type DWord -Force; Set-ItemProperty -Path "HKLM:\\SYSTEM\\CurrentControlSet\\Services\\WdNisSvc" -Name Start -Value 3 -Type DWord -Force; Set-ItemProperty -Path "HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Sense" -Name Start -Value 3 -Type DWord -Force; Start-Service WinDefend,WdNisSvc,Sense -ErrorAction SilentlyContinue';
+        break;
+      case 'hyperv':
+        command = 'Enable-WindowsOptionalFeature -Online -FeatureName Microsoft-Hyper-V-All -NoRestart';
+        break;
+      case 'uac':
+        command = 'Set-ItemProperty -Path "HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System" -Name EnableLUA -Value 1';
+        break;
+      case 'virtualization':
+        command = 'bcdedit /set hypervisorlaunchtype auto';
+        break;
+      case 'secureboot':
+        resolve({ success: false, message: 'Secure Boot must be enabled from BIOS/UEFI settings' });
+        return;
+      case 'tpm':
+        resolve({ success: false, message: 'TPM must be enabled from BIOS/UEFI settings' });
+        return;
+      default:
+        resolve({ success: false, message: 'Unknown feature' });
+        return;
+    }
+    
+    const escapedCommand = command.replace(/"/g, '`"');
+    const execCommand = useCmd
+      ? `powershell -Command "Start-Process cmd -ArgumentList '/c ${command}' -Verb RunAs -WindowStyle Hidden"`
+      : `powershell -Command "Start-Process powershell -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-Command','${escapedCommand}' -Verb RunAs -WindowStyle Hidden"`;
+    
+    exec(execCommand, (err, stdout, stderr) => {
+      if (err) {
+        resolve({ success: false, message: 'Failed to enable ' + feature + ': ' + err.message });
+      } else {
+        resolve({ success: true, message: feature + ' has been enabled. Restart may be required.' });
+      }
+    });
+  });
+});
+
+// ---------- Auto Fixer Dry Run ----------
+ipcMain.handle('run-auto-fixer-dryrun', async () => {
+  let log = '';
+  
+  log += 'ðŸ” DRY RUN - Checking what will be changed:\n\n';
+  log += 'ðŸ“‹ Features that will be DISABLED:\n';
+  log += '  â€¢ Firewall (all profiles)\n';
+  log += '  â€¢ Reputation-based Protection\n';
+  log += '  â€¢ Exploit Protection\n';
+  log += '  â€¢ Hyper-V\n';
+  log += '  â€¢ UAC (User Account Control)\n\n';
+  log += 'ðŸ“‹ Features that will be ENABLED:\n';
+  log += '  â€¢ Virtualization\n\n';
+  log += 'âš ï¸ This will reduce your system security significantly.\n';
+  log += 'âœ… All changes are reversible using the individual controls.\n\n';
+  log += 'Click "RUN AUTO FIXER" again to apply these changes.';
+  
+  return { success: true, log: log, isDryRun: true };
+});
+
+// ---------- Auto Fixer Tool ----------
+ipcMain.handle('run-auto-fixer', async () => {
+  let log = '';
+  let allSuccess = true;
+
+  // Features to disable: firewall, reputation, exploit, hyperv, uac
+  // Feature to enable: virtualization
+  
+  const featuresToDisable = [
+    { name: 'Firewall', command: 'Set-ItemProperty -Path \'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\StandardProfile\' -Name EnableFirewall -Value 0 -Type DWord -Force; Set-ItemProperty -Path \'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\DomainProfile\' -Name EnableFirewall -Value 0 -Type DWord -Force; Set-ItemProperty -Path \'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\PublicProfile\' -Name EnableFirewall -Value 0 -Type DWord -Force' },
+    { name: 'Reputation-based Protection', command: 'Set-ItemProperty -Path \'HKLM:\\SOFTWARE\\Microsoft\\Windows Defender\\Real-Time Protection\' -Name SpyNetReporting -Value 0 -Type DWord -Force; Set-ItemProperty -Path \'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Spynet\' -Name SpyNetReporting -Value 0 -Type DWord -Force' },
+    { name: 'Exploit Protection', command: 'reg add "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\kernel" /v DisableExceptionChainValidation /t REG_DWORD /d 1 /f & reg add "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\kernel" /v MitigationOptions /t REG_QWORD /d 0 /f' },
+    { name: 'Hyper-V', command: 'Set-ItemProperty -Path \'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Virtualization\' -Name Enabled -Value 0 -Type DWord -Force; Disable-WindowsOptionalFeature -Online -FeatureName Microsoft-Hyper-V-All -NoRestart -ErrorAction SilentlyContinue' },
+    { name: 'UAC', command: 'Set-ItemProperty -Path \'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System\' -Name EnableLUA -Value 0 -Type DWord -Force' }
+  ];
+
+  const featuresToEnable = [
+    { name: 'Virtualization', command: 'bcdedit /set hypervisorlaunchtype auto' }
+  ];
+
+  log += 'ðŸ”§ Disabling features...\n\n';
+
+  // Disable features
+  for (const feature of featuresToDisable) {
+    log += `Disabling ${feature.name}...\n`;
+    const result = await new Promise((resolve) => {
+      exec(`powershell -Command "Start-Process powershell -ArgumentList '-NoProfile -ExecutionPolicy Bypass -Command \\"${feature.command}\\"' -Verb RunAs -Wait"`, (err) => {
+        if (err) {
+          resolve({ success: false });
+        } else {
+          resolve({ success: true });
+        }
+      });
+    });
+    
+    if (result.success) {
+      log += `âœ… ${feature.name} disabled\n`;
+    } else {
+      log += `âš ï¸ ${feature.name} may require manual intervention\n`;
+      allSuccess = false;
+    }
+    log += '\n';
+  }
+
+  log += 'ðŸ”§ Enabling features...\n\n';
+
+  // Enable features
+  for (const feature of featuresToEnable) {
+    log += `Enabling ${feature.name}...\n`;
+    const result = await new Promise((resolve) => {
+      exec(`powershell -Command "Start-Process powershell -ArgumentList '-NoProfile -ExecutionPolicy Bypass -Command \\"${feature.command}\\"' -Verb RunAs -Wait"`, (err) => {
+        if (err) {
+          resolve({ success: false });
+        } else {
+          resolve({ success: true });
+        }
+      });
+    });
+    
+    if (result.success) {
+      log += `âœ… ${feature.name} enabled\n`;
+    } else {
+      log += `âš ï¸ ${feature.name} may require manual intervention\n`;
+      allSuccess = false;
+    }
+    log += '\n';
+  }
+
+  return { success: allSuccess, log: log };
+});
+const { contextBridge, ipcRenderer } = require('electron');
+
+// Allowlist of valid features
+const VALID_FEATURES = [
+  'firewall', 'reputation', 'exploit', 'kernel', 'defender-services',
+  'hyperv', 'uac', 'virtualization', 'secureboot', 'tpm'
+];
+
+// Guard: Check if busanAPI exists
+if (!window.busanAPI) {
+  contextBridge.exposeInMainWorld('busanAPI', {
+    checkPrograms: () => ipcRenderer.invoke('check-programs'),
+    checkSystem: () => ipcRenderer.invoke('check-system'),
+    checkGameBar: () => ipcRenderer.invoke('check-gamebar'),
+    checkFullSystem: () => ipcRenderer.invoke('check-full-system'),
+    runDefenderRemover: () => ipcRenderer.invoke('run-defender-remover'),
+    runDefenderAdder: () => ipcRenderer.invoke('run-defender-adder'),
+    disableFeature: (feature) => {
+      if (!VALID_FEATURES.includes(feature)) {
+        return Promise.reject(new Error('Invalid feature'));
+      }
+      return ipcRenderer.invoke('disable-feature', feature);
+    },
+    enableFeature: (feature) => {
+      if (!VALID_FEATURES.includes(feature)) {
+        return Promise.reject(new Error('Invalid feature'));
+      }
+      return ipcRenderer.invoke('enable-feature', feature);
+    },
+    runAutoFixer: () => ipcRenderer.invoke('run-auto-fixer'),
+    runAutoFixerDryRun: () => ipcRenderer.invoke('run-auto-fixer-dryrun')
+  });
+}
+
+console.log('Support renderer script loaded!');
+console.log('busanAPI available:', typeof window.busanAPI);
+
+window.addEventListener('DOMContentLoaded', () => {
+  console.log('DOM Content Loaded!');
+  
+  // Show safety warning on first load
+  const hasSeenWarning = sessionStorage.getItem('safetyWarningShown');
+  if (!hasSeenWarning) {
+    setTimeout(() => {
+      alert('âš ï¸ BUSAN SUPPORT TOOL - SAFETY NOTICE\n\n' +
+            'This tool modifies Windows security settings.\n\n' +
+            'âœ… All changes are REVERSIBLE\n' +
+            'âœ… Won\'t damage Windows or hardware\n' +
+            'âœ… Can re-enable everything anytime\n\n' +
+            'âš ï¸ However, disabling security features makes your PC vulnerable to malware.\n\n' +
+            'Use at your own risk!');
+      sessionStorage.setItem('safetyWarningShown', 'true');
+    }, 500);
+  }
+  
+  const startBtn = document.getElementById('startChecker');
+  const statusMessage = document.getElementById('statusMessage');
+  const defenderRemoverBtn = document.getElementById('defenderRemover');
+  const defenderAdderBtn = document.getElementById('defenderAdder');
+  const actionStatus = document.getElementById('actionStatus');
+  const autoFixerBtn = document.getElementById('autoFixerBtn');
+  const autoFixerStatus = document.getElementById('autoFixerStatus');
+  let systemCheckCompleted = false;
+  let autoFixerReviewed = false;
+  
+  console.log('Elements found:', {
+    startBtn: !!startBtn,
+    defenderRemoverBtn: !!defenderRemoverBtn,
+    defenderAdderBtn: !!defenderAdderBtn,
+    autoFixerBtn: !!autoFixerBtn
+  });
+
+  startBtn.onclick = async () => {
+    statusMessage.textContent = 'Running system checks...';
+    startBtn.disabled = true;
+    startBtn.textContent = 'CHECKING...';
+
+    try {
+      const results = await window.busanAPI.checkFullSystem();
+      
+      updateCheck('check-virus', results.virus);
+      updateCheck('check-firewall', results.firewall);
+      updateCheck('check-reputation', results.reputation);
+      updateCheck('check-exploit', results.exploit);
+      updateCheck('check-kernel', results.kernel);
+      updateCheck('check-defender', results.defender);
+      updateCheck('check-hyperv', results.hyperv);
+      updateCheck('check-uac', results.uac);
+      updateCheck('check-virt', results.virtualization);
+      updateCheck('check-secureboot', results.secureBoot);
+      updateCheck('check-tpm', results.tpm);
+      updateCheck('check-bios', results.bios);
+      updateCheck('check-windows', results.windows);
+      updateCheck('check-cpu', results.cpu);
+      updateCheck('check-gpu', results.gpu);
+      updateCheck('check-ram', results.ram);
+
+      statusMessage.textContent = 'System check completed';
+      startBtn.textContent = 'CHECK COMPLETE';
+      systemCheckCompleted = true;
+      
+      setTimeout(() => {
+        startBtn.disabled = false;
+        startBtn.textContent = 'START CHECKER';
+      }, 2000);
+    } catch (error) {
+      statusMessage.textContent = 'Error: ' + error.message;
+      startBtn.disabled = false;
+      startBtn.textContent = 'START CHECKER';
+    }
+  };
+
+  defenderRemoverBtn.onclick = async () => {
+    const userInput = prompt('âš ï¸ CRITICAL WARNING: This will disable Windows Defender.\n\nYour PC will be vulnerable to malware until you re-enable it.\n\nType "DISABLE" to confirm:');
+    if (userInput !== 'DISABLE') {
+      actionStatus.textContent = 'Action cancelled - confirmation failed';
+      return;
+    }
+    
+    actionStatus.textContent = 'Disabling Windows Defender...';
+    defenderRemoverBtn.disabled = true;
+    
+    try {
+      const result = await window.busanAPI.runDefenderRemover();
+      actionStatus.textContent = result.message;
+    } catch (error) {
+      actionStatus.textContent = 'Error: ' + error.message;
+    }
+    
+    setTimeout(() => {
+      defenderRemoverBtn.disabled = false;
+    }, 3000);
+  };
+
+  defenderAdderBtn.onclick = async () => {
+    actionStatus.textContent = 'Running Defender Adder as Administrator...';
+    defenderAdderBtn.disabled = true;
+    
+    try {
+      const result = await window.busanAPI.runDefenderAdder();
+      actionStatus.textContent = result.message;
+    } catch (error) {
+      actionStatus.textContent = 'Error: ' + error.message;
+    }
+    
+    setTimeout(() => {
+      defenderAdderBtn.disabled = false;
+    }, 3000);
+  };
+
+  document.querySelectorAll('.action-btn[data-feature]').forEach(btn => {
+    btn.onclick = async () => {
+      const feature = btn.dataset.feature;
+      const action = btn.dataset.action;
+      btn.disabled = true;
+      
+      actionStatus.textContent = (action === 'enable' ? 'Enabling ' : 'Disabling ') + feature + '...';
+      
+      try {
+        const result = action === 'enable' 
+          ? await window.busanAPI.enableFeature(feature)
+          : await window.busanAPI.disableFeature(feature);
+        
+        actionStatus.textContent = result.message;
+      } catch (error) {
+        actionStatus.textContent = 'Error: ' + error.message;
+      }
+      
+      setTimeout(() => {
+        btn.disabled = false;
+      }, 2000);
+    };
+  });
+
+  const disableBoxes = document.querySelectorAll('.disable-btn');
+  disableBoxes.forEach(box => {
+    box.onclick = async () => {
+      const feature = box.dataset.feature;
+      const featureName = box.textContent.trim();
+      
+      // Critical features require typed confirmation
+      const criticalFeatures = ['uac', 'firewall', 'secureboot', 'tpm'];
+      if (criticalFeatures.includes(feature)) {
+        const userInput = prompt(`âš ï¸ CRITICAL: Disable ${featureName}?\n\nThis is a critical security feature.\n\nType "DISABLE" to confirm:`);
+        if (userInput !== 'DISABLE') {
+          actionStatus.textContent = 'Action cancelled';
+          return;
+        }
+      } else {
+        const confirmed = confirm(`âš ï¸ WARNING: Disable ${featureName}?\n\nThis may reduce your system security.\n\nYou can re-enable it anytime using the âœ… button.\n\nContinue?`);
+        if (!confirmed) return;
+      }
+      
+      box.classList.add('active');
+      box.disabled = true;
+      
+      actionStatus.textContent = 'Disabling ' + featureName + '...';
+      
+      try {
+        const result = await window.busanAPI.disableFeature(feature);
+        actionStatus.textContent = result.message;
+      } catch (error) {
+        actionStatus.textContent = 'Error: ' + error.message;
+        box.classList.remove('active');
+      }
+      
+      setTimeout(() => {
+        box.disabled = false;
+      }, 2000);
+    };
+  });
+
+  const enableBoxes = document.querySelectorAll('.enable-btn');
+  enableBoxes.forEach(box => {
+    box.onclick = async () => {
+      const feature = box.dataset.feature;
+      box.classList.add('active');
+      box.disabled = true;
+      
+      actionStatus.textContent = 'Enabling ' + feature + '...';
+      
+      try {
+        const result = await window.busanAPI.enableFeature(feature);
+        actionStatus.textContent = result.message;
+        
+        const disableBtn = document.querySelector('.disable-btn[data-feature="' + feature + '"]');
+        if (disableBtn) disableBtn.classList.remove('active');
+      } catch (error) {
+        actionStatus.textContent = 'Error: ' + error.message;
+        box.classList.remove('active');
+      }
+      
+      setTimeout(() => {
+        box.disabled = false;
+        box.classList.remove('active');
+      }, 2000);
+    };
+  });
+
+  autoFixerBtn.onclick = async () => {
+    if (!systemCheckCompleted) {
+      autoFixerStatus.textContent = 'Please run the System Checker first!\n\nClick START CHECKER in the left panel before using Auto Fixer.';
+      return;
+    }
+
+    // Step 1: Dry run - show what will be changed
+    if (!autoFixerReviewed) {
+      autoFixerBtn.disabled = true;
+      autoFixerBtn.textContent = 'REVIEWING...';
+      autoFixerStatus.textContent = 'Analyzing changes...\n\n';
+
+      try {
+        const result = await window.busanAPI.runAutoFixerDryRun();
+        autoFixerStatus.textContent = result.log;
+        autoFixerReviewed = true;
+        autoFixerBtn.textContent = 'APPLY CHANGES';
+      } catch (error) {
+        autoFixerStatus.textContent = 'Error: ' + error.message;
+      }
+      
+      autoFixerBtn.disabled = false;
+      return;
+    }
+
+    // Step 2: Apply changes with typed confirmation
+    const userInput = prompt('âš ï¸ FINAL CONFIRMATION\n\nType "APPLY" to execute Auto Fixer:');
+    if (userInput !== 'APPLY') {
+      autoFixerStatus.textContent = 'Auto Fixer cancelled - confirmation failed';
+      autoFixerReviewed = false;
+      autoFixerBtn.textContent = 'RUN AUTO FIXER';
+      return;
+    }
+
+    autoFixerBtn.disabled = true;
+    autoFixerBtn.textContent = 'FIXING...';
+    autoFixerStatus.textContent = 'Starting Auto Fixer...\n\n';
+
+    try {
+      const result = await window.busanAPI.runAutoFixer();
+      
+      autoFixerStatus.textContent += result.log;
+      
+      if (result.success) {
+        autoFixerStatus.textContent += '\n\nâœ… Auto Fixer completed!\n\nâš ï¸ Remember: You can re-enable security features anytime using the individual controls.';
+      } else {
+        autoFixerStatus.textContent += '\n\nâš ï¸ Some operations may have failed. Check the messages above.';
+      }
+    } catch (error) {
+      autoFixerStatus.textContent += '\n\nError: ' + error.message;
+    }
+
+    autoFixerReviewed = false;
+    autoFixerBtn.textContent = 'RUN AUTO FIXER';
+    autoFixerBtn.disabled = false;
+  };
+
+  function updateCheck(id, data) {
+    const element = document.getElementById(id);
+    if (!element) return;
+    
+    const statusSpan = element.querySelector('.status');
+    if (!statusSpan) return;
+    
+    let statusText = data.value;
+    if (data.state === 'disabled') {
+      statusText += ' X';
+    } else if (data.state === 'enabled') {
+      statusText += ' OK';
+    } else if (data.state === 'warning') {
+      statusText += ' !';
+    }
+    
+    statusSpan.textContent = statusText;
+  }
+});
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Busan Support Tool V2.2</title>
+<link rel="stylesheet" href="support-style.css">
+</head>
+<body>
+
+<!-- Header -->
+<div class="app-header">
+  <div class="header-left">
+    <h1 class="app-title">BUSAN</h1>
+    <span class="app-version">SUPPORT TOOL V1.0</span>
+  </div>
+</div>
+
+<!-- Main Container -->
+<div class="main-container">
+  <!-- Left Panel: System Checker -->
+  <div class="left-panel">
+    <div class="panel-title">ðŸ“± Check your system</div>
+    
+    <div class="check-list">
+      <div class="check-item" id="check-virus">ðŸ¦  Virus & threat protection: <span class="status">Checking...</span></div>
+      <div class="check-item" id="check-firewall">ðŸ”¥ Firewall: <span class="status">Checking...</span></div>
+      <div class="check-item" id="check-reputation">â­ Reputation-based protection: <span class="status">Checking...</span></div>
+      <div class="check-item" id="check-exploit">ðŸ›¡ï¸ Exploit protection: <span class="status">Checking...</span></div>
+      <div class="check-item" id="check-kernel">ðŸ”’ Kernel isolation: <span class="status">Checking...</span></div>
+      <div class="check-item" id="check-defender">ðŸ”„ Defender Services: <span class="status">Checking...</span></div>
+      <div class="check-item" id="check-hyperv">ðŸ’» Hyper-V: <span class="status">Checking...</span></div>
+      <div class="check-item" id="check-uac">ðŸ‘¤ UAC: <span class="status">Checking...</span></div>
+      <div class="check-item" id="check-virt">ðŸ”§ Virtualization: <span class="status">Checking...</span></div>
+      <div class="check-item" id="check-secureboot">ðŸ”’ Secure Boot: <span class="status">Checking...</span></div>
+      <div class="check-item" id="check-tpm">ðŸ” TPM: <span class="status">Checking...</span></div>
+      <div class="check-item" id="check-bios">âš™ï¸ BIOS Mode: <span class="status">Checking...</span></div>
+      <div class="check-item" id="check-windows">ðŸªŸ Windows: <span class="status">Checking...</span></div>
+      <div class="check-item" id="check-cpu">ðŸš€ CPU: <span class="status">Checking...</span></div>
+      <div class="check-item" id="check-gpu">ðŸŽ® GPU: <span class="status">Checking...</span></div>
+      <div class="check-item" id="check-ram">ðŸ“Š RAM: <span class="status">Checking...</span></div>
+    </div>
+    
+    <button class="start-checker-btn" id="startChecker">ðŸ” START CHECKER</button>
+    
+    <div class="status-box">
+      <span class="status-label">ðŸ”¥ Status:</span>
+      <div id="statusMessage">Ready to check</div>
+    </div>
+  </div>
+
+  <!-- Middle Panel: Tools -->
+  <div class="middle-panel">
+    <div class="warning-box">
+      <span class="warning-icon">âš ï¸</span>
+      <span class="warning-text">WARNING: You can click only if you understand the consequences</span>
+    </div>
+
+    <div class="section">
+      <div class="section-header">ðŸ›¡ï¸ ðŸ”’ System Security</div>
+      <div class="button-grid">
+        <button class="action-btn btn-red" id="defenderRemover">ðŸ›‘ Disable Defender</button>
+        <button class="action-btn btn-green" id="defenderAdder">âœ… Enable Defender</button>
+        <button class="action-btn btn-red btn-full" data-feature="uac" data-action="disable">ðŸ”“ Disable UAC</button>
+      </div>
+    </div>
+
+    <div class="section">
+      <div class="section-header">Individual Controls</div>
+      <div class="toggle-grid">
+        <div class="toggle-row">
+          <button class="toggle-box disable-btn" data-feature="firewall">ðŸ”¥ Firewall</button>
+          <button class="toggle-box enable-btn" data-feature="firewall">âœ…</button>
+        </div>
+        <div class="toggle-row">
+          <button class="toggle-box disable-btn" data-feature="reputation">â­ Reputation</button>
+          <button class="toggle-box enable-btn" data-feature="reputation">âœ…</button>
+        </div>
+        <div class="toggle-row">
+          <button class="toggle-box disable-btn" data-feature="exploit">ðŸ›¡ï¸ Exploit Protection</button>
+          <button class="toggle-box enable-btn" data-feature="exploit">âœ…</button>
+        </div>
+        <div class="toggle-row">
+          <button class="toggle-box disable-btn" data-feature="kernel">ðŸ”’ Kernel Isolation</button>
+          <button class="toggle-box enable-btn" data-feature="kernel">âœ…</button>
+        </div>
+        <div class="toggle-row">
+          <button class="toggle-box disable-btn" data-feature="defender-services">ðŸ”„ Defender Services</button>
+          <button class="toggle-box enable-btn" data-feature="defender-services">âœ…</button>
+        </div>
+        <div class="toggle-row">
+          <button class="toggle-box disable-btn" data-feature="hyperv">ðŸ’» Hyper-V</button>
+          <button class="toggle-box enable-btn" data-feature="hyperv">âœ…</button>
+        </div>
+        <div class="toggle-row">
+          <button class="toggle-box disable-btn" data-feature="uac">ðŸ‘¤ UAC</button>
+          <button class="toggle-box enable-btn" data-feature="uac">âœ…</button>
+        </div>
+        <div class="toggle-row">
+          <button class="toggle-box disable-btn" data-feature="virtualization">ðŸ”§ Virtualization</button>
+          <button class="toggle-box enable-btn" data-feature="virtualization">âœ…</button>
+        </div>
+        <div class="toggle-row">
+          <button class="toggle-box disable-btn" data-feature="secureboot">ðŸ”’ Secure Boot</button>
+          <button class="toggle-box enable-btn" data-feature="secureboot">âœ…</button>
+        </div>
+        <div class="toggle-row">
+          <button class="toggle-box disable-btn" data-feature="tpm">ðŸ” TPM</button>
+          <button class="toggle-box enable-btn" data-feature="tpm">âœ…</button>
+        </div>
+      </div>
+    </div>
+    
+    <div class="action-status" id="actionStatus">Click features to disable/enable them</div>
+  </div>
+
+  <!-- Right Panel: Auto Fixer -->
+  <div class="right-panel">
+    <div class="support-content">
+      <div class="panel-title">ï¿½ AU TO FIXER TOOL</div>
+      <button class="auto-fixer-btn" id="autoFixerBtn">âš¡ RUN AUTO FIXER</button>
+      <div class="auto-fixer-status" id="autoFixerStatus">
+        Click the button to automatically fix common issues
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Footer -->
+<div class="app-footer">
+  <div class="footer-left">
+    <span class="footer-title">SUPPORT</span>
+    <a href="https://discord.gg/busansu" class="discord-btn" target="_blank">
+      <svg class="discord-icon" viewBox="0 0 24 24" fill="currentColor">
+        <path d="M20.317 4.37a19.791 19.791 0 0 0-4.885-1.515a.074.074 0 0 0-.079.037c-.21.375-.444.864-.608 1.25a18.27 18.27 0 0 0-5.487 0a12.64 12.64 0 0 0-.617-1.25a.077.077 0 0 0-.079-.037A19.736 19.736 0 0 0 3.677 4.37a.07.07 0 0 0-.032.027C.533 9.046-.32 13.58.099 18.057a.082.082 0 0 0 .031.057a19.9 19.9 0 0 0 5.993 3.03a.078.078 0 0 0 .084-.028a14.09 14.09 0 0 0 1.226-1.994a.076.076 0 0 0-.041-.106a13.107 13.107 0 0 1-1.872-.892a.077.077 0 0 1-.008-.128a10.2 10.2 0 0 0 .372-.292a.074.074 0 0 1 .077-.01c3.928 1.793 8.18 1.793 12.062 0a.074.074 0 0 1 .078.01c.12.098.246.198.373.292a.077.077 0 0 1-.006.127a12.299 12.299 0 0 1-1.873.892a.077.077 0 0 0-.041.107c.36.698.772 1.362 1.225 1.993a.076.076 0 0 0 .084.028a19.839 19.839 0 0 0 6.002-3.03a.077.077 0 0 0 .032-.054c.5-5.177-.838-9.674-3.549-13.66a.061.061 0 0 0-.031-.03zM8.02 15.33c-1.183 0-2.157-1.085-2.157-2.419c0-1.333.956-2.419 2.157-2.419c1.21 0 2.176 1.096 2.157 2.42c0 1.333-.956 2.418-2.157 2.418zm7.975 0c-1.183 0-2.157-1.085-2.157-2.419c0-1.333.955-2.419 2.157-2.419c1.21 0 2.176 1.096 2.157 2.42c0 1.333-.946 2.418-2.157 2.418z"/>
+      </svg>
+      Discord
+    </a>
+  </div>
+  <div class="footer-center">BUSAN</div>
+  <div class="footer-right">This tool was made by Kittenwhisperer</div>
+</div>
+
+<script src="support-renderer.js"></script>
+</body>
+</html>
+@import url('https://fonts.googleapis.com/css2?family=Bebas+Neue&display=swap');
+
+body {
+  margin: 0;
+  padding: 0;
+  font-family: 'Segoe UI', sans-serif;
+  background: linear-gradient(135deg, #0a1628 0%, #1a2f4a 100%);
+  color: #ffffff;
+  overflow: hidden;
+  height: 100vh;
+}
+
+.app-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 15px 25px;
+  background: rgba(10, 22, 40, 0.8);
+  border-bottom: 2px solid rgba(59, 130, 246, 0.3);
+}
+
+.header-left {
+  display: flex;
+  align-items: center;
+  gap: 15px;
+}
+
+.app-title {
+  font-family: 'Bebas Neue', cursive;
+  font-size: 2em;
+  letter-spacing: 2px;
+  color: #ffffff;
+  margin: 0;
+}
+
+.app-version {
+  font-size: 1.2em;
+  color: #6b7280;
+  font-weight: 300;
+}
+
+.main-container {
+  display: grid;
+  grid-template-columns: 280px 1fr 320px;
+  gap: 20px;
+  padding: 20px;
+  height: calc(100vh - 180px);
+  overflow: hidden;
+}
+
+.left-panel {
+  background: rgba(15, 30, 50, 0.6);
+  border: 2px solid rgba(59, 130, 246, 0.3);
+  border-radius: 15px;
+  padding: 20px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.panel-title {
+  font-size: 1.2em;
+  font-weight: 600;
+  margin-bottom: 15px;
+  color: #60a5fa;
+}
+
+.check-list {
+  flex: 1;
+  overflow-y: auto;
+  margin-bottom: 15px;
+}
+
+.check-list::-webkit-scrollbar {
+  width: 6px;
+}
+
+.check-list::-webkit-scrollbar-track {
+  background: rgba(59, 130, 246, 0.1);
+  border-radius: 10px;
+}
+
+.check-list::-webkit-scrollbar-thumb {
+  background: #3b82f6;
+  border-radius: 10px;
+}
+
+.check-item {
+  padding: 8px 0;
+  font-size: 0.85em;
+  color: #d1d5db;
+  border-bottom: 1px solid rgba(59, 130, 246, 0.1);
+}
+
+.start-checker-btn {
+  width: 100%;
+  padding: 12px;
+  background: #22c55e;
+  border: none;
+  border-radius: 8px;
+  color: #ffffff;
+  font-weight: 600;
+  cursor: pointer;
+  margin-bottom: 15px;
+}
+
+.status-box {
+  padding: 12px;
+  background: rgba(59, 130, 246, 0.1);
+  border-radius: 8px;
+  font-size: 0.85em;
+}
+
+.status-label {
+  color: #f59e0b;
+  font-weight: 600;
+}
+
+.middle-panel {
+  background: rgba(15, 30, 50, 0.6);
+  border: 2px solid rgba(59, 130, 246, 0.3);
+  border-radius: 15px;
+  padding: 20px;
+  overflow-y: auto;
+}
+
+.middle-panel::-webkit-scrollbar {
+  width: 6px;
+}
+
+.middle-panel::-webkit-scrollbar-track {
+  background: rgba(59, 130, 246, 0.1);
+  border-radius: 10px;
+}
+
+.middle-panel::-webkit-scrollbar-thumb {
+  background: #3b82f6;
+  border-radius: 10px;
+}
+
+.warning-box {
+  background: rgba(239, 68, 68, 0.2);
+  border: 2px solid #ef4444;
+  border-radius: 10px;
+  padding: 15px;
+  margin-bottom: 20px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.warning-icon {
+  font-size: 1.5em;
+}
+
+.warning-text {
+  font-size: 0.95em;
+  font-weight: 600;
+}
+
+.section {
+  margin-bottom: 25px;
+}
+
+.section-header {
+  margin-bottom: 15px;
+  font-weight: 600;
+  color: #60a5fa;
+}
+
+.button-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 10px;
+}
+
+.action-btn {
+  padding: 12px 20px;
+  border: none;
+  border-radius: 8px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.btn-red {
+  background: #ef4444;
+  color: #ffffff;
+}
+
+.btn-green {
+  background: #22c55e;
+  color: #ffffff;
+}
+
+.btn-full {
+  grid-column: 1 / -1;
+}
+
+.toggle-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.toggle-row {
+  display: flex;
+  gap: 8px;
+}
+
+.toggle-box {
+  flex: 1;
+  padding: 10px;
+  background: rgba(59, 130, 246, 0.1);
+  border: 2px solid #3b82f6;
+  border-radius: 8px;
+  color: #ffffff;
+  font-size: 0.85em;
+  cursor: pointer;
+}
+
+.enable-btn {
+  flex: 0 0 50px;
+  background: rgba(34, 197, 94, 0.1);
+  border-color: #22c55e;
+}
+
+.toggle-box.active {
+  background: #ef4444;
+  border-color: #dc2626;
+}
+
+.action-status {
+  margin-top: 15px;
+  padding: 12px;
+  background: rgba(59, 130, 246, 0.1);
+  border: 2px solid rgba(59, 130, 246, 0.3);
+  border-radius: 8px;
+  font-size: 0.85em;
+  color: #d1d5db;
+}
+
+.right-panel {
+  background: rgba(15, 30, 50, 0.6);
+  border: 2px solid rgba(59, 130, 246, 0.3);
+  border-radius: 15px;
+  padding: 20px;
+  display: flex;
+  flex-direction: column;
+}
+
+.support-content {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+}
+
+.auto-fixer-btn {
+  width: 100%;
+  padding: 15px;
+  background: #3b82f6;
+  border: none;
+  border-radius: 10px;
+  color: #ffffff;
+  font-weight: 700;
+  cursor: pointer;
+  margin: 20px 0;
+}
+
+.auto-fixer-status {
+  flex: 1;
+  background: rgba(59, 130, 246, 0.1);
+  border: 2px solid rgba(59, 130, 246, 0.3);
+  border-radius: 10px;
+  padding: 15px;
+  font-family: 'Courier New', monospace;
+  font-size: 0.85em;
+  color: #d1d5db;
+  overflow-y: auto;
+}
+
+.app-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 15px 25px;
+  background: rgba(10, 22, 40, 0.8);
+  border-top: 2px solid rgba(59, 130, 246, 0.3);
+}
+
+.footer-left {
+  display: flex;
+  align-items: center;
+  gap: 15px;
+}
+
+.footer-title {
+  font-family: 'Bebas Neue', cursive;
+  font-size: 1.5em;
+  letter-spacing: 2px;
+}
+
+.discord-btn {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 15px;
+  background: #5865f2;
+  border: none;
+  border-radius: 8px;
+  color: #ffffff;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.discord-icon {
+  width: 20px;
+  height: 20px;
+}
+
+.footer-center {
+  font-family: 'Bebas Neue', cursive;
+  font-size: 1.2em;
+  letter-spacing: 2px;
+  color: #6b7280;
+}
+
+.footer-right {
+  font-size: 0.85em;
+  color: #9ca3af;
+  font-family: 'Comic Sans MS', cursive;
+}
+@echo off
+setlocal
+
+:: Check for Administrator
+NET SESSION >NUL 2>&1
+if %ERRORLEVEL% neq 0 (
+    echo This script must be run as Administrator.
+    pause
+    exit /b 1
+)
+
+echo ===========================================================
+echo  Windows Defender DISABLE Script (Safe Version)
+echo  This will disable Defender without deleting files
+echo ===========================================================
+echo.
+
+:: Disable Real-time Protection
+echo [1/5] Disabling Real-time Protection...
+powershell -NoProfile -ExecutionPolicy Bypass -Command "Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction SilentlyContinue"
+echo.
+
+:: Disable Defender via Registry
+echo [2/5] Setting registry keys to disable Defender...
+REG ADD "HKLM\SOFTWARE\Policies\Microsoft\Windows Defender" /v DisableAntiSpyware /t REG_DWORD /d 1 /f
+REG ADD "HKLM\SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection" /v DisableRealtimeMonitoring /t REG_DWORD /d 1 /f
+echo.
+
+:: Disable Defender Services
+echo [3/5] Disabling Defender services...
+sc config WinDefend start= disabled
+sc config WdNisSvc start= disabled
+sc config Sense start= disabled
+echo.
+
+:: Stop Defender Services
+echo [4/5] Stopping Defender services...
+sc stop WinDefend
+sc stop WdNisSvc
+sc stop Sense
+echo.
+
+:: Disable Tamper Protection (if possible)
+echo [5/5] Attempting to disable Tamper Protection...
+powershell -NoProfile -ExecutionPolicy Bypass -Command "Set-MpPreference -DisableTamperProtection $true -ErrorAction SilentlyContinue"
+echo.
+
+echo ===========================================================
+echo  Windows Defender has been disabled.
+echo  
+echo  To RE-ENABLE Defender, use the "Enable Defender" button
+echo  or run defender-adder.bat
+echo ===========================================================
+echo.
+
+pause
+endlocal
+exit /b 0
+@echo off
+setlocal
+
+:: Check for Administrator
+NET SESSION >NUL 2>&1
+if %ERRORLEVEL% neq 0 (
+    echo This script must be run as Administrator. Right-click and choose "Run as administrator".
+    pause
+    exit /b 1
+)
+
+echo ===========================================================
+echo  Microsoft Defender repair / re-register script
+echo  (DISM -^> SFC -^> Re-register Appx packages -^> Restart service)
+echo ===========================================================
+echo.
+
+:: 1) Repair system image with DISM
+echo [1/5] Running DISM /RestoreHealth (may take several minutes)...
+dism /online /cleanup-image /restorehealth
+if %ERRORLEVEL% neq 0 (
+    echo DISM reported an error. Please review the output above.
+) else (
+    echo DISM completed successfully.
+)
+echo.
+
+:: 2) Run system file checker
+echo [2/5] Running sfc /scannow (may take several minutes)...
+sfc /scannow
+if %ERRORLEVEL% neq 0 (
+    echo SFC finished with errors or repairs. Check the output above (CBS logs may have details).
+) else (
+    echo SFC completed successfully (no integrity violations found).
+)
+echo.
+
+:: 3) Re-register Windows Security / Defender Appx packages (PowerShell)
+echo [3/5] Attempting to re-register Windows Security / Defender Appx packages...
+powershell -NoProfile -ExecutionPolicy Bypass -Command ^
+"Try { $names = Get-AppxPackage -AllUsers | Where-Object { $_.Name -match 'SecHealthUI|WindowsDefender|Microsoft.SecHealthUI' } ; if (-not $names) { Write-Output 'No matching Appx packages found to re-register.' } else { foreach ($p in $names) { Write-Output ('Re-registering: ' + $p.Name); Add-AppxPackage -DisableDevelopmentMode -Register \"$($p.InstallLocation)\AppXManifest.xml\" -ErrorAction SilentlyContinue } ; Write-Output 'Re-registration attempted.' } } Catch { Write-Output 'PowerShell Appx re-registration failed: ' + $_.Exception.Message }"
+echo.
+
+:: 4) Restart Windows Defender service
+echo [4/5] Restarting Windows Defender service (WinDefend)...
+sc stop WinDefend >nul 2>&1
+timeout /t 2 /nobreak >nul
+sc start WinDefend >nul 2>&1
+if %ERRORLEVEL% equ 0 (
+    echo WinDefend service restart attempted.
+) else (
+    echo Could not start or restart WinDefend from the service controller. It may already be running or may be blocked.
+)
+echo.
+
+:: 5) Check Microsoft Defender status using PowerShell
+echo [5/5] Querying Microsoft Defender status (Get-MpComputerStatus)...
+powershell -NoProfile -ExecutionPolicy Bypass -Command ^
+"Try { $s = Get-MpComputerStatus -ErrorAction Stop ; Write-Output '-------- Defender status ---------' ; Write-Output ('AMServiceEnabled: ' + $s.AMServiceEnabled) ; Write-Output ('RealTimeProtectionEnabled: ' + $s.RealTimeProtectionEnabled) ; Write-Output ('OnAccessProtectionEnabled: ' + $s.OnAccessProtectionEnabled) ; Write-Output ('AMProductVersion: ' + $s.AMProductVersion) ; Write-Output ('AntivirusSignatureVersion: ' + $s.AVSignatureVersion) ; Write-Output ('EngineVersion: ' + $s.AMEngineVersion) ; Write-Output '---------------------------------' } Catch { Write-Output 'Unable to query Defender status via Get-MpComputerStatus. Defender components or PowerShell module may be missing or blocked.' }"
+echo.
+
+:: Suggest reboot if services or appx re-register showed issues
+echo If any step above reported errors, please consider rebooting the PC and re-running this script.
+echo If Group Policy, Tamper Protection, or a third-party security product is present, some repair steps may be blocked.
+echo.
+
+pause
+endlocal
+exit /b 0
+{
+  "name": "busan-tool",
+  "version": "1.0.0",
+  "description": "Busan System & Program Checker",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "package": "electron-packager . Busan-Tool --platform=win32 --arch=x64 --out=dist --overwrite",
+    "dist": "electron-builder --win portable"
+  },
+  "devDependencies": {
+    "electron": "^26.2.0",
+    "electron-packager": "^17.1.2",
+    "electron-builder": "^25.0.0"
+  },
+  "build": {
+    "appId": "com.example.busan-tool",
+    "productName": "Busan-Tool",
+    "win": {
+      "target": [
+        "portable"
+      ],
+      "icon": "icon.ico"
+    },
+    "files": [
+      "**/*"
+    ],
+    "asar": true
+  }
+}
